@@ -1,0 +1,13 @@
+name: Test
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node match.test.mjs
+      - run: node rules.test.mjs
+      - run: for f in app.js stats.js rules.js match.js packs.js sfx.js telemetry.js; do node --check "$f"; done

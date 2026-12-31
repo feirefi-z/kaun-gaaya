@@ -1,10 +1,15 @@
-import { artistsOf, whoMatches } from "./match.js?v=5";
+import { artistsOf, cleanTitle } from "./match.js";
+import { PACKS } from "./packs.js";
+import { KNOCKOUT_MAX_ROUNDS, MODES, TARGETS, hintFor, judge, knockedOut, speedPoints, standings } from "./rules.js";
+import { play, sound } from "./sfx.js";
+import { track } from "./telemetry.js";
 
 // One player hosts: their browser picks the songs, judges guesses and publishes
 // the game state. Messages travel through a public MQTT relay, so it works
 // across any networks that allow an outgoing WebSocket.
 // ponytail: one free public broker with no login, on port 8084. Anyone who knows
-// a room code could spoof messages. Move to a relay you own if that bites.
+// a room code could spoof messages, and it has no uptime promise. Move to a
+// relay you own before relying on this for a big audience.
 
 const BROKER = "wss://broker.emqx.io:8084/mqtt";
 const STATE = (code) => `kaun-gaaya/${code}/state`; // host -> everyone, retained
@@ -12,25 +17,10 @@ const INBOX = (code) => `kaun-gaaya/${code}/host`; // everyone -> host
 const REVEAL_MS = 7000;
 const HOST_GRACE_MS = 60000; // how long guests wait for a host who dropped
 const GUESS_GAP_MS = 700; // stops someone machine-gunning names
-const SINCE = "2016"; // only songs released from this year on
+const MAX_PLAYERS = 40;
 const SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
-const MIXES = { both: "Bollywood + English", hindi: "Bollywood only", english: "English only" };
-
-const ARTISTS = {
-  hindi: [
-    "Arijit Singh", "Shreya Ghoshal", "Jubin Nautiyal", "Vishal Mishra", "Sachet Tandon", "Darshan Raval", "B Praak",
-    "Neha Kakkar", "Badshah", "Yo Yo Honey Singh", "Diljit Dosanjh", "Karan Aujla", "AP Dhillon", "Atif Aslam",
-    "Armaan Malik", "Sunidhi Chauhan", "Shilpa Rao", "Jonita Gandhi", "Anirudh Ravichander", "Sid Sriram",
-    "Mohit Chauhan", "Sonu Nigam", "Asees Kaur", "Dhvani Bhanushali", "Guru Randhawa", "Stebin Ben", "Amit Trivedi",
-    "Vishal Dadlani", "Benny Dayal", "Nikhita Gandhi", "Anuv Jain", "Jasleen Royal", "Faheem Abdullah",
-  ],
-  english: [
-    "Taylor Swift", "Ed Sheeran", "The Weeknd", "Dua Lipa", "Justin Bieber", "Billie Eilish", "Ariana Grande",
-    "Bruno Mars", "Coldplay", "Imagine Dragons", "Drake", "Post Malone", "Harry Styles", "Olivia Rodrigo",
-    "Sabrina Carpenter", "Shawn Mendes", "Maroon 5", "Rihanna", "Eminem", "Adele", "Lady Gaga", "Charlie Puth",
-    "Selena Gomez", "One Direction", "Doja Cat", "SZA", "Kendrick Lamar", "Travis Scott",
-  ],
-};
+const DEFAULTS = { mode: "race", target: "artist", packs: ["bollywood", "pop"], rounds: 10, secs: 20 };
+const ASK = { artist: "Name the artist", song: "Name the song", either: "Name the artist or the song" };
 
 const app = document.getElementById("app");
 const audio = document.getElementById("audio");
@@ -38,6 +28,7 @@ const toastBox = document.getElementById("toast");
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const pick = (list) => list[Math.floor(Math.random() * list.length)];
 const hue = (id) => [...id].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 7);
+const $ = (id) => document.getElementById(id);
 
 // Storage can be blocked; the game then simply forgets across reloads.
 const store = {
@@ -60,14 +51,25 @@ const store = {
 let client; // our connection to the relay
 let isHost = false;
 let room = "";
+// Each player holds a private key and is known to others only by its digest,
+// so nobody can read an id off the scoreboard and answer as someone else.
 // Kept for the tab's life, so a reload comes back as the same player.
-let myId = store.get("sessionStorage", "kg-id") || Math.random().toString(36).slice(2, 10);
-store.set("sessionStorage", "kg-id", myId);
+const myKey = store.get("sessionStorage", "kg-key") || crypto.randomUUID();
+store.set("sessionStorage", "kg-key", myKey);
+const digest = async (text) =>
+  [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 12);
+const myId = await digest(myKey);
 let game = null; // latest state
 let shown = ""; // which screen is built, so typing is not wiped by updates
+let answerShown = ""; // which answer box is built
 let notice = "";
 let deadline = 0; // local time the current clip ends
 let known = null; // player ids seen so far, for "joined" toasts
+let lastFeed = "";
+let lastTick = 0;
+
+sound.muted = store.get("localStorage", "kg-muted") === true;
+audio.muted = sound.muted;
 
 function toast(text) {
   toastBox.textContent = text;
@@ -87,10 +89,13 @@ const parse = (payload) => {
 // ---------- host ----------
 
 const used = new Set();
-const searches = new Map(); // artist -> tracks, so each artist is fetched once
+const searches = new Map(); // pack:artist -> tracks, so each is fetched once
 const lastGuess = new Map();
 let song = null;
+let correct = []; // ids, in the order right answers arrived this song
+let matched = ""; // what the first right answer named
 let clock = 0;
+let hintClock = 0;
 let endsAt = 0;
 
 function send() {
@@ -100,32 +105,35 @@ function send() {
   show(state);
 }
 
-async function tracksBy(artist) {
-  if (searches.has(artist)) return searches.get(artist);
-  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(artist)}&country=IN&media=music&entity=song&limit=60`;
+async function tracksBy(packKey, artist) {
+  const key = `${packKey}:${artist}`;
+  if (searches.has(key)) return searches.get(key);
+  const pack = PACKS[packKey];
+  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(artist)}&country=IN&media=music&entity=song&limit=80`;
   const { results } = await (await fetch(url)).json();
-  const key = artist.toLowerCase();
+  const name = artist.toLowerCase();
   // The search lists an artist's best-known songs first, so the top of it is the hits.
   const tracks = results
-    .filter((t) => t.previewUrl && t.artistName.toLowerCase().includes(key))
-    .filter((t) => t.releaseDate >= SINCE && !/karaoke|instrumental|lo-?fi|remix|slowed|reverb|cover/i.test(t.trackName))
+    .filter((t) => t.previewUrl && t.artistName.toLowerCase().includes(name))
+    .filter((t) => t.releaseDate >= pack.since && (!pack.until || t.releaseDate < pack.until))
+    .filter((t) => !/karaoke|instrumental|lo-?fi|remix|slowed|reverb|cover|live/i.test(t.trackName))
     .slice(0, 25);
-  searches.set(artist, tracks);
+  searches.set(key, tracks);
   return tracks;
 }
 
-async function pickSong(mix) {
-  const pool = mix === "both" ? [...ARTISTS.hindi, ...ARTISTS.english] : ARTISTS[mix];
+async function pickSong(packs) {
+  const pool = packs.flatMap((key) => PACKS[key].artists.map((artist) => [key, artist]));
   for (let tries = 0; tries < 8; tries++) {
     try {
-      const fresh = (await tracksBy(pick(pool))).filter((t) => !used.has(t.trackId));
+      const fresh = (await tracksBy(...pick(pool))).filter((t) => !used.has(t.trackId));
       if (!fresh.length) continue;
       const t = pick(fresh);
       used.add(t.trackId);
       // Guests named only in the title, "Song (feat. SZA)", are credited artists too.
       const guests = t.trackName.match(/\((?:feat|ft|with)\.? ([^)]+)\)/i)?.[1];
       const artist = guests && !t.artistName.includes(guests) ? `${t.artistName}, ${guests}` : t.artistName;
-      return { title: t.trackName, artist, art: t.artworkUrl100.replace("100x100", "300x300"), url: t.previewUrl };
+      return { title: t.trackName, artist, art: t.artworkUrl100.replace("100x100", "300x300"), url: t.previewUrl, genre: t.primaryGenreName || "", year: t.releaseDate.slice(0, 4) };
     } catch {
       await new Promise((done) => setTimeout(done, 600)); // network hiccup: try another artist
     }
@@ -133,78 +141,138 @@ async function pickSong(mix) {
   return null;
 }
 
+// Still in the running for this song.
+const contenders = () => game.players.filter((p) => !p.away && !p.out);
+
 async function startRound() {
   if (game.phase === "loading" || game.phase === "playing") return;
   clearTimeout(clock);
+  for (const p of game.players) {
+    p.answered = false;
+    p.gain = 0;
+  }
+  correct = [];
+  matched = "";
   game.phase = "loading";
   game.reveal = null;
   game.feed = [];
+  game.hint = "";
   send();
-  song = await pickSong(game.settings.mix);
+  song = await pickSong(game.settings.packs);
   if (!song) {
     game.phase = "lobby";
     game.error = "Could not load a song. Check the host's internet and press continue.";
     return send();
   }
+  const ms = game.settings.secs * 1000;
   game.error = "";
   game.round++;
   game.phase = "playing";
   game.url = song.url;
+  game.art = song.art;
   game.credits = artistsOf(song.artist).length;
-  endsAt = Date.now() + game.settings.secs * 1000;
+  endsAt = Date.now() + ms;
   send();
-  clock = setTimeout(() => endRound(null, null), game.settings.secs * 1000);
+  track("song_played");
+  clock = setTimeout(finishRound, ms);
+  hintClock = setTimeout(() => {
+    game.hint = hintFor(song, game.settings.target);
+    send();
+  }, ms / 2);
 }
 
-function endRound(winner, matched) {
+function finishRound() {
+  if (game.phase !== "playing") return;
   clearTimeout(clock);
+  clearTimeout(hintClock);
+  const { mode } = game.settings;
+  const outs = mode === "knockout" ? knockedOut(game.players.filter((p) => !p.out).map((p) => p.id), correct) : [];
+  for (const p of game.players) {
+    if (!outs.includes(p.id)) continue;
+    p.out = true;
+    p.outAt = game.round;
+  }
+  const first = game.players.find((p) => p.id === correct[0]);
   game.phase = "reveal";
-  game.reveal = { title: song.title, artist: song.artist, art: song.art, winner: winner?.name ?? null, winnerId: winner?.id ?? null, matched };
+  game.reveal = {
+    title: cleanTitle(song.title), artist: song.artist, art: song.art, genre: song.genre, year: song.year, matched,
+    first: first?.name ?? null, firstId: first?.id ?? null, right: correct.length, outIds: outs,
+  };
   send();
   clock = setTimeout(() => {
-    if (game.round >= game.settings.rounds) {
-      game.phase = "over";
-      send();
-    } else startRound();
+    const alive = game.players.filter((p) => !p.out).length;
+    const done = mode === "knockout" ? alive <= 1 || game.round >= KNOCKOUT_MAX_ROUNDS : game.round >= game.settings.rounds;
+    if (!done) return startRound();
+    game.phase = "over";
+    send();
+    track("game_finished");
   }, REVEAL_MS);
 }
 
 function startGame() {
-  for (const p of game.players) p.score = 0;
+  if (game.settings.mode === "knockout" && game.players.filter((p) => !p.away).length < 2) {
+    game.error = "Knockout needs at least two players.";
+    return send();
+  }
+  for (const p of game.players) {
+    p.score = 0;
+    p.out = false;
+    delete p.outAt;
+  }
   game.round = 0;
   game.phase = "lobby";
+  track("game_started");
+  track(`mode_${game.settings.mode}`);
   startRound();
 }
 
 // The host's own guesses come through here too, so arrival order is the order.
 function onGuess(id, text) {
   const player = game.players.find((p) => p.id === id);
-  if (!player || game.phase !== "playing" || typeof text !== "string") return;
+  if (!player || player.out || player.answered || game.phase !== "playing" || typeof text !== "string") return;
   text = text.trim().slice(0, 60);
   if (!text || Date.now() - (lastGuess.get(id) || 0) < GUESS_GAP_MS) return;
   lastGuess.set(id, Date.now());
-  const matched = whoMatches(text, song.artist);
-  if (matched) {
-    player.score++;
-    return endRound(player, matched);
+  const result = judge(text, song, game.settings.target);
+  if (!result) {
+    game.feed = [...game.feed.slice(-5), { id, name: player.name, text, n: Date.now() }];
+    return send();
   }
-  game.feed = [...game.feed.slice(-5), { id, name: player.name, text }];
-  send();
+  const { mode, secs } = game.settings;
+  player.answered = true;
+  player.gain = mode === "points" ? speedPoints(endsAt - Date.now(), secs * 1000) : 1;
+  player.score += player.gain;
+  correct.push(id);
+  matched ||= result.label;
+  // A race ends on the first right answer; the others once everyone is in.
+  if (mode === "race" || contenders().every((p) => p.answered)) finishRound();
+  else send();
 }
 
-function onMessage(msg) {
-  if (!msg || typeof msg.id !== "string") return;
-  const player = game.players.find((p) => p.id === msg.id);
+const ids = new Map(); // private key -> public id, for everyone who has joined
+
+async function onMessage(msg) {
+  if (!msg || typeof msg.key !== "string" || msg.key.length > 64) return;
+  // Unknown keys are digested first; that also covers a host who reloaded and lost the map.
+  if (!ids.has(msg.key)) ids.set(msg.key, await digest(msg.key));
+  const id = ids.get(msg.key);
+  if (!id || !game) return;
+  const player = game.players.find((p) => p.id === id);
   if (msg.type === "join") {
     if (player) player.away = false;
-    else game.players.push({ id: msg.id, name: String(msg.name || "Player").trim().slice(0, 16) || "Player", score: 0 });
+    else if (game.players.length < MAX_PLAYERS) {
+      // Arriving mid-knockout means watching until the next game.
+      const late = game.settings.mode === "knockout" && game.round > 0 && game.phase !== "over";
+      game.players.push({ id, name: String(msg.name || "Player").trim().slice(0, 16) || "Player", score: 0, ...(late ? { out: true, outAt: 0 } : {}) });
+    }
     send();
-  } else if (msg.type === "guess") onGuess(msg.id, msg.text);
+  } else if (msg.type === "guess") onGuess(id, msg.text);
   else if (msg.type === "leave" && player) {
     // Mid-game leavers keep their score in case they come back.
     if (game.phase === "lobby" && !game.round) game.players = game.players.filter((p) => p !== player);
     else player.away = true;
     send();
+    if (game.phase === "playing" && game.settings.mode !== "race" && correct.length && contenders().every((p) => p.answered)) finishRound();
   }
 }
 
@@ -218,10 +286,12 @@ function hostRoom(name, saved) {
     client.subscribe(INBOX(room), { qos: 1 });
     if (!game) {
       clearTimeout(giveUp);
-      // A reloaded host picks the game up between rounds, scores intact.
-      game = saved
-        ? { ...saved, phase: saved.phase === "over" ? "over" : "lobby", reveal: null, feed: [], error: "" }
-        : { code: room, phase: "lobby", players: [{ id: myId, name, score: 0 }], round: 0, settings: { mix: "both", rounds: 10, secs: 30 }, url: "", credits: 1, reveal: null, feed: [], error: "" };
+      // A reloaded host picks the game up between songs, scores intact.
+      if (saved) game = { ...saved, phase: saved.phase === "over" ? "over" : "lobby", reveal: null, feed: [], error: "" };
+      else {
+        game = { code: room, phase: "lobby", players: [{ id: myId, name, score: 0 }], round: 0, settings: structuredClone(DEFAULTS), url: "", art: "", credits: 1, hint: "", reveal: null, feed: [], error: "" };
+        track("room_created");
+      }
       history.replaceState(null, "", `?room=${room}`);
     }
     send(); // also re-announces the room after a reconnect
@@ -231,18 +301,49 @@ function hostRoom(name, saved) {
 
 // ---------- guest ----------
 
+// State arrives over a public relay, so a guest trusts none of it: anything
+// malformed is dropped, and links may only point at Apple's media servers.
+const text = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
+const media = (v) => (typeof v === "string" && /^https:\/\/[a-z0-9.-]+\.(?:apple\.com|mzstatic\.com)\//.test(v) ? v : "");
+const count = (v, max) => (Number.isFinite(v) ? Math.min(Math.max(0, Math.round(v)), max) : 0);
+
+function sane(s) {
+  const set = s?.settings;
+  if (!set || !MODES[set.mode] || !TARGETS[set.target] || !Array.isArray(set.packs) || !Array.isArray(s.players)) return null;
+  if (!["lobby", "loading", "playing", "reveal", "over"].includes(s.phase)) return null;
+  const packs = set.packs.filter((k) => PACKS[k]);
+  const players = s.players.slice(0, MAX_PLAYERS).map((p) => ({
+    id: text(p?.id, 12).replace(/[^a-f0-9]/g, "") || "0", name: text(p?.name, 16) || "Player", score: count(p?.score, 1e6), gain: count(p?.gain, 1000),
+    away: p?.away === true, out: p?.out === true, answered: p?.answered === true, ...(Number.isFinite(p?.outAt) ? { outAt: p.outAt } : {}),
+  }));
+  if (!packs.length || !players.length) return null;
+  const r = s.reveal;
+  const reveal = r && {
+    title: text(r.title, 200), artist: text(r.artist, 300), art: media(r.art), genre: text(r.genre, 40), year: text(r.year, 4), matched: text(r.matched, 200),
+    first: r.first == null ? null : text(r.first, 16), firstId: text(r.firstId, 12), right: count(r.right, MAX_PLAYERS),
+    outIds: Array.isArray(r.outIds) ? r.outIds.map((id) => text(id, 12)) : [],
+  };
+  if (s.phase === "reveal" && !reveal) return null;
+  return {
+    code: text(s.code, 4), phase: s.phase, players, round: count(s.round, 99), left: count(s.left, 30000),
+    settings: { mode: set.mode, target: set.target, packs, rounds: count(set.rounds, 20) || 10, secs: count(set.secs, 30) || 20 },
+    url: media(s.url), art: media(s.art), credits: count(s.credits, 20), hint: text(s.hint, 200), reveal, error: text(s.error, 200),
+    feed: Array.isArray(s.feed) ? s.feed.slice(-6).map((f) => ({ id: text(f?.id, 12), name: text(f?.name, 16), text: text(f?.text, 60), n: count(f?.n, 1e15) })) : [],
+  };
+}
+
 let lastJoin = 0;
 function askToJoin(name) {
   if (Date.now() - lastJoin < 2000) return;
   lastJoin = Date.now();
-  client.publish(INBOX(room), JSON.stringify({ type: "join", id: myId, name }), { qos: 1 });
+  client.publish(INBOX(room), JSON.stringify({ type: "join", key: myKey, name }), { qos: 1 });
 }
 
 function joinRoom(name, code) {
   isHost = false;
   room = code;
   history.replaceState(null, "", `?room=${room}`);
-  client = mqtt.connect(BROKER, { will: { topic: INBOX(room), payload: JSON.stringify({ type: "leave", id: myId }), qos: 1 } });
+  client = mqtt.connect(BROKER, { will: { topic: INBOX(room), payload: JSON.stringify({ type: "leave", key: myKey }), qos: 1 } });
   let found = false;
   let hostGone = 0;
   const giveUp = setTimeout(() => {
@@ -261,7 +362,8 @@ function joinRoom(name, code) {
     askToJoin(name);
   });
   client.on("message", (_, payload) => {
-    const state = parse(payload);
+    const raw = parse(payload);
+    const state = raw?.phase === "closed" ? raw : sane(raw);
     if (!state) return;
     if (state.phase === "closed") {
       if (!found || hostGone) return;
@@ -276,10 +378,12 @@ function joinRoom(name, code) {
     hostGone = 0;
     if (!state.players.some((p) => p.id === myId && !p.away)) {
       if (!game) {
-        app.innerHTML = `<div class="hero"><h1>Kaun Gaaya?</h1></div><div class="card"><p role="status"><b>Found room ${esc(code)}.</b> Waiting for the host to let you in…</p><p class="muted small">If this stays, ask the host to open the game on their screen. A host who switched to another app cannot answer.</p></div>`;
+        const full = state.players.length >= MAX_PLAYERS;
+        app.innerHTML = `<div class="hero"><h1 class="logo">Kaun Gaaya?</h1></div><div class="card"><p role="status"><b>Found room ${esc(code)}.</b> ${full ? "It is full." : "Waiting for the host to let you in…"}</p><p class="muted small">If this stays, ask the host to open the game on their screen. A host who switched to another app cannot answer.</p></div>`;
       }
       return askToJoin(name);
     }
+    if (!game) track("room_joined");
     show(state);
   });
 }
@@ -297,6 +401,7 @@ function fail(message) {
 
 function home() {
   shown = "home";
+  document.body.dataset.phase = "home";
   const code = (new URLSearchParams(location.search).get("room") || "").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 4);
   const saved = store.get("sessionStorage", "kg-host");
   const mine = saved && saved.id === myId && saved.game.code === code ? saved.game : null; // our own room, after a reload
@@ -304,8 +409,8 @@ function home() {
   app.innerHTML = `
     <div class="hero">
       <div class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-      <h1>Kaun Gaaya?</h1>
-      <p>A hit song plays. First to name the artist takes the point.</p>
+      <h1 class="logo">Kaun Gaaya?</h1>
+      <p class="tag">The song plays. You name it first.</p>
     </div>
     ${notice ? `<p class="error card" role="alert">${esc(notice)}</p>` : ""}
     <form class="card" id="enter">
@@ -315,18 +420,16 @@ function home() {
       <input id="code" class="codebox" maxlength="4" autocapitalize="characters" autocomplete="off" placeholder="ABCD" value="${esc(code)}" />
       <button class="big">${label(code)}</button>
     </form>
-    <ol class="steps muted small">
-      <li>One person creates a room and shares the link.</li>
-      <li>Everyone hears the same clip: new Bollywood, English pop, or both.</li>
-      <li>Type any artist on the song. Typos are forgiven.</li>
-    </ol>
-    <p class="muted small center">Clips are 30-second previews from Apple Music.</p>`;
-  const codeBox = document.getElementById("code");
+    <div class="modes">
+      ${Object.values(MODES).map((m) => `<div class="tile"><b>${m.name}</b><span>${m.blurb}</span></div>`).join("")}
+    </div>
+    <p class="muted small center">Bollywood, Punjabi, English pop, hip-hop, rock and K-pop.<br />Clips are 30-second previews from Apple Music.<br />Anonymous play counts are collected. <a href="stats.html">See the numbers</a>.</p>`;
+  const codeBox = $("code");
   const clean = () => codeBox.value.toUpperCase().replace(/[^A-Z]/g, "");
   codeBox.oninput = () => (document.querySelector("#enter button").textContent = label(clean()));
-  document.getElementById("enter").onsubmit = (e) => {
+  $("enter").onsubmit = (e) => {
     e.preventDefault();
-    const name = document.getElementById("name").value.trim().slice(0, 16);
+    const name = $("name").value.trim().slice(0, 16);
     const wanted = clean();
     if (!name) return;
     store.set("localStorage", "kg-name", name);
@@ -334,7 +437,7 @@ function home() {
     audio.src = SILENCE;
     audio.play().catch(() => {});
     notice = "";
-    app.innerHTML = `<div class="hero"><h1>Kaun Gaaya?</h1></div><p class="muted center" role="status">Connecting…</p>`;
+    app.innerHTML = `<div class="hero"><h1 class="logo">Kaun Gaaya?</h1></div><p class="muted center" role="status">Connecting…</p>`;
     if (mine && wanted === code) hostRoom(name, mine);
     else if (wanted) joinRoom(name, wanted);
     else hostRoom(name);
@@ -343,155 +446,273 @@ function home() {
 
 const face = (p) => `<span class="face" style="--h:${hue(p.id)}" aria-hidden="true">${esc(p.name[0].toUpperCase())}</span>`;
 
-const scores = (state) =>
-  `<ol class="scores">${[...state.players]
-    .sort((a, b) => b.score - a.score)
+function scores(state) {
+  const { mode } = state.settings;
+  const tag = (p) =>
+    `${p.id === myId ? "<em>you</em>" : ""}${p.away ? "<em>away</em>" : ""}${p.out ? '<em class="outtag">out</em>' : ""}`;
+  const badge = (p) =>
+    state.phase === "reveal" && p.gain ? `<i class="gain">+${p.gain}</i>` : state.phase === "playing" && p.answered ? '<i class="gain">in</i>' : "";
+  return `<ol class="scores">${standings(state.players, mode)
     .map(
       (p, i) =>
-        `<li class="${p.id === myId ? "me" : ""} ${p.away ? "away" : ""}"><span class="rank">${i + 1}</span>${face(p)}<span class="who">${esc(p.name)}${p.id === myId ? ' <em>you</em>' : ""}${p.away ? " <em>away</em>" : ""}</span><b>${p.score}</b></li>`,
+        `<li class="${p.id === myId ? "me" : ""} ${p.away ? "away" : ""} ${p.out ? "out" : ""}"><span class="rank">${i + 1}</span>${face(p)}<span class="who">${esc(p.name)}${tag(p)}</span>${badge(p)}<b>${p.score}</b></li>`,
     )
     .join("")}</ol>`;
+}
 
-const option = (value, text, current) => `<option value="${value}" ${String(value) === String(current) ? "selected" : ""}>${text}</option>`;
+const choice = (setting, value, text, current) =>
+  `<button type="button" class="seg" data-set="${setting}" data-value="${value}" aria-pressed="${String(value) === String(current)}">${text}</button>`;
+
+function summary(set) {
+  const length = set.mode === "knockout" ? "until one is left" : `${set.rounds} songs`;
+  return `${MODES[set.mode].name} · ${TARGETS[set.target]} · ${length} · ${set.secs}s clips<br />${set.packs.map((k) => PACKS[k].name).join(", ")}`;
+}
+
+function lobby(state, host) {
+  const set = state.settings;
+  const link = `${location.origin}${location.pathname}?room=${state.code}`;
+  const resumable = state.round > 0 && (set.mode === "knockout" ? state.players.filter((p) => !p.out).length > 1 : state.round < set.rounds);
+  app.innerHTML = `
+    <div class="card center roomcard">
+      <p class="muted small">Room code</p>
+      <p class="code">${esc(state.code)}</p>
+      <div class="row">
+        <button class="ghost" id="copy">Copy invite link</button>
+        ${navigator.share ? `<button class="ghost" id="share">Share</button>` : ""}
+      </div>
+    </div>
+    ${
+      host
+        ? `<div class="card">
+            <h2>Mode</h2>
+            <div class="modes pickable">${Object.entries(MODES)
+              .map(([k, m]) => `<button type="button" class="tile" data-set="mode" data-value="${k}" aria-pressed="${k === set.mode}"><b>${m.name}</b><span>${m.blurb}</span></button>`)
+              .join("")}</div>
+            <h2>Guess the</h2>
+            <div class="segs">${Object.entries(TARGETS).map(([k, t]) => choice("target", k, t, set.target)).join("")}</div>
+            <h2>Music</h2>
+            <div class="segs wrap">${Object.entries(PACKS)
+              .map(([k, p]) => `<button type="button" class="seg" data-pack="${k}" aria-pressed="${set.packs.includes(k)}">${p.name}</button>`)
+              .join("")}</div>
+            ${set.mode === "knockout" ? "" : `<h2>Songs</h2><div class="segs">${[5, 10, 15, 20].map((n) => choice("rounds", n, n, set.rounds)).join("")}</div>`}
+            <h2>Clip length</h2>
+            <div class="segs">${[10, 15, 20, 30].map((n) => choice("secs", n, `${n}s`, set.secs)).join("")}</div>
+          </div>`
+        : `<div class="card"><h2>Game</h2><p class="muted">${summary(set)}</p><p class="muted small">${MODES[set.mode].blurb}</p></div>`
+    }
+    <div class="card"><h2>Players <span class="muted small">· ${state.players.length}</span></h2><div id="scores"></div></div>
+    <p class="error" id="error" role="alert"></p>
+    ${
+      host
+        ? `${resumable ? `<button class="big" id="resume">Continue from song ${state.round + 1}</button>` : ""}
+           <button class="${resumable ? "ghost" : "big"}" id="start">${resumable ? "Restart from zero" : "Start game"}</button>
+           <p class="muted small center">Keep this page open on your screen. Friends cannot join while you are in another app.</p>`
+        : `<p class="muted center" role="status">Waiting for the host to start…</p>`
+    }`;
+  $("copy").onclick = (e) =>
+    navigator.clipboard?.writeText(link).then(() => (e.target.textContent = "Link copied"), () => prompt("Copy this link", link)) ?? prompt("Copy this link", link);
+  if ($("share")) $("share").onclick = () => navigator.share({ title: "Kaun Gaaya?", text: `Join my room ${state.code}`, url: link }).catch(() => {});
+  if (!host) return;
+  $("start").onclick = startGame;
+  if (resumable) $("resume").onclick = startRound;
+}
+
+// Host settings: the lobby is rebuilt from state, so a click only edits state.
+app.addEventListener("click", (e) => {
+  const button = e.target.closest("[data-set], [data-pack]");
+  if (!button || !isHost || game?.phase !== "lobby") return;
+  const set = game.settings;
+  if (button.dataset.pack) {
+    const key = button.dataset.pack;
+    const next = set.packs.includes(key) ? set.packs.filter((k) => k !== key) : [...set.packs, key];
+    if (!next.length) return toast("Keep at least one kind of music");
+    set.packs = next;
+  } else {
+    const { set: name, value } = button.dataset;
+    set[name] = name === "rounds" || name === "secs" ? Number(value) : value;
+  }
+  game.error = "";
+  send();
+});
+
+function answerBox(state) {
+  const me = state.players.find((p) => p.id === myId);
+  const status = me?.out ? "out" : me?.answered ? "in" : "open";
+  if (answerShown === `${shown}-${status}`) return;
+  answerShown = `${shown}-${status}`;
+  const box = $("answer");
+  if (status === "out") box.innerHTML = `<p class="locked outtag">You are out. Watching the rest.</p>`;
+  else if (status === "in") {
+    box.innerHTML = `<p class="locked">Locked in${state.settings.mode === "points" ? ` · +${me.gain}` : ""}</p>`;
+    play("right");
+  } else {
+    box.innerHTML = `<form class="row" id="guess"><input id="text" maxlength="60" placeholder="Type your answer" aria-label="Your guess" autocomplete="off" autocapitalize="words" enterkeyhint="send" /><button>Guess</button></form>`;
+    const input = $("text");
+    input.focus();
+    $("guess").onsubmit = (e) => {
+      e.preventDefault();
+      if (!input.value.trim()) return;
+      if (isHost) onGuess(myId, input.value);
+      else client.publish(INBOX(room), JSON.stringify({ type: "guess", key: myKey, text: input.value }), { qos: 1 });
+      input.value = "";
+    };
+  }
+}
+
+function confetti() {
+  const box = document.createElement("div");
+  box.className = "confetti";
+  box.innerHTML = Array.from({ length: 60 }, (_, i) => `<i style="--x:${Math.random() * 100}vw;--d:${Math.random() * 1.5}s;--t:${2.5 + Math.random() * 2}s;--h:${(i * 47) % 360}"></i>`).join("");
+  document.body.append(box);
+  setTimeout(() => box.remove(), 6000);
+}
 
 function show(state) {
   if (!isHost) game = state;
   const host = isHost;
   const set = state.settings;
-  const key = `${state.phase}-${state.round}`;
+  const key = state.phase === "lobby" ? `lobby-${state.round}-${JSON.stringify(set)}` : `${state.phase}-${state.round}`;
 
-  if (known) for (const p of state.players) if (!known.has(p.id) && p.id !== myId) toast(`${p.name} joined`);
+  if (known) {
+    for (const p of state.players) {
+      if (known.has(p.id) || p.id === myId) continue;
+      toast(`${p.name} joined`);
+      play("join");
+    }
+  }
   known = new Set(state.players.map((p) => p.id));
 
   if (state.phase === "playing") {
     deadline = Date.now() + state.left;
     if (audio.dataset.url !== state.url) {
       audio.dataset.url = audio.src = state.url;
-      audio.play().catch(() => document.getElementById("unmute")?.removeAttribute("hidden"));
+      audio.play().catch(() => $("unmute")?.removeAttribute("hidden"));
     }
   } else if (state.phase !== "reveal") audio.pause();
 
+  document.body.dataset.phase = state.phase; // the background reacts to it
   if (key !== shown) {
     shown = key;
-    const dots = Array.from({ length: set.rounds }, (_, i) => `<i class="${i < state.round - 1 ? "done" : i === state.round - 1 ? "cur" : ""}"></i>`).join("");
-    const head = `<header class="top"><span class="chip">Room ${esc(state.code)}</span><span class="muted small">Song ${Math.max(state.round, 1)} of ${set.rounds}</span></header><div class="dots" aria-hidden="true">${dots}</div>`;
-    if (state.phase === "lobby") {
-      const link = `${location.origin}${location.pathname}?room=${state.code}`;
-      const resumable = state.round > 0 && state.round < set.rounds;
-      app.innerHTML = `
-        <div class="card center">
-          <p class="muted small">Room code</p>
-          <p class="code">${esc(state.code)}</p>
-          <button class="ghost" id="copy">Copy invite link</button>
-        </div>
-        <div class="card">
-          <h2>Game</h2>
-          ${
-            host
-              ? `<div class="settings">
-                  <label>Songs<select id="mix">${Object.entries(MIXES).map(([v, t]) => option(v, t, set.mix)).join("")}</select></label>
-                  <label>How many<select id="rounds">${[5, 10, 15, 20].map((n) => option(n, `${n} songs`, set.rounds)).join("")}</select></label>
-                  <label>Clip length<select id="secs">${[10, 15, 20, 30].map((n) => option(n, `${n} seconds`, set.secs)).join("")}</select></label>
-                </div>`
-              : `<p id="rules" class="muted"></p>`
-          }
-        </div>
-        <div class="card"><h2>Players <span class="muted small" id="count"></span></h2><div id="scores"></div></div>
-        <p class="error" id="error" role="alert"></p>
-        ${
-          host
-            ? `${resumable ? `<button class="big" id="resume">Continue from song ${state.round + 1}</button>` : ""}
-               <button class="${resumable ? "ghost" : "big"}" id="start">${resumable ? "Restart from zero" : "Start game"}</button>
-               <p class="muted small center">Keep this page open on your screen. Friends cannot join while you are in another app.</p>`
-            : `<p class="muted center" role="status">Waiting for the host to start…</p>`
-        }`;
-      document.getElementById("copy").onclick = (e) =>
-        navigator.clipboard?.writeText(link).then(() => (e.target.textContent = "Link copied"), () => prompt("Copy this link", link)) ?? prompt("Copy this link", link);
-      if (host) {
-        document.getElementById("start").onclick = startGame;
-        if (resumable) document.getElementById("resume").onclick = startRound;
-        for (const id of ["mix", "rounds", "secs"]) {
-          document.getElementById(id).onchange = (e) => {
-            game.settings[id] = id === "mix" ? e.target.value : Number(e.target.value);
-            send();
-          };
-        }
-      }
-    } else if (state.phase === "loading") {
+    answerShown = "";
+    const alive = state.players.filter((p) => !p.out).length;
+    const where = set.mode === "knockout" ? `Song ${Math.max(state.round, 1)} · ${alive} left` : `Song ${Math.max(state.round, 1)} of ${set.rounds}`;
+    const dots = set.mode === "knockout" ? "" : `<div class="dots" aria-hidden="true">${Array.from({ length: set.rounds }, (_, i) => `<i class="${i < state.round - 1 ? "done" : i === state.round - 1 ? "cur" : ""}"></i>`).join("")}</div>`;
+    const head = `<header class="top"><span class="chip">${esc(state.code)}</span><span class="muted small">${MODES[set.mode].name} · ${where}</span><button class="icon" id="mute" aria-pressed="${sound.muted}" aria-label="Mute sound">${sound.muted ? "Sound off" : "Sound on"}</button></header>${dots}`;
+    if (state.phase === "lobby") lobby(state, host);
+    else if (state.phase === "loading") {
       app.innerHTML = `${head}<div class="card center stage"><div class="eq slow" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div><p role="status">Picking the next song…</p></div><div class="card" id="scores"></div>`;
     } else if (state.phase === "playing") {
       app.innerHTML = `${head}
         <div class="card stage">
-          <div class="now">
-            <div class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-            <div class="count" id="count" aria-hidden="true"></div>
+          <div class="disc">
+            <img class="art blur" src="${esc(state.art)}" alt="" />
+            <svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="56" class="track" /><circle cx="60" cy="60" r="56" id="ring" /></svg>
+            <span class="count" id="count" aria-hidden="true"></span>
           </div>
-          <div class="bar"><i id="bar"></i></div>
-          <p class="muted small center">${state.credits > 1 ? `${state.credits} artists are credited on this song. Naming any one wins.` : "Who is singing?"}</p>
+          <p class="ask">${ASK[set.target]}</p>
+          <p class="hint" id="hint" aria-live="polite"></p>
           <button class="ghost" id="unmute" hidden>Tap to hear the song</button>
-          <form class="row" id="guess">
-            <input id="text" maxlength="60" placeholder="Type the artist" aria-label="Your guess" autocomplete="off" autocapitalize="words" enterkeyhint="send" />
-            <button>Guess</button>
-          </form>
+          <div id="answer"></div>
           <ul class="feed" id="feed" aria-live="polite"></ul>
+          ${host ? `<button class="link" id="skip">Skip this song</button>` : ""}
         </div>
         <div class="card" id="scores"></div>`;
-      document.getElementById("unmute").onclick = (e) => audio.play().then(() => (e.target.hidden = true));
-      const box = document.getElementById("text");
-      box.focus();
-      document.getElementById("guess").onsubmit = (e) => {
-        e.preventDefault();
-        if (!box.value.trim()) return;
-        if (host) onGuess(myId, box.value);
-        else client.publish(INBOX(room), JSON.stringify({ type: "guess", id: myId, text: box.value }), { qos: 1 });
-        box.value = "";
-      };
+      $("unmute").onclick = (e) => audio.play().then(() => (e.target.hidden = true));
+      if (host) $("skip").onclick = finishRound;
     } else if (state.phase === "reveal") {
       const r = state.reveal;
-      const names = artistsOf(r.artist).map((a) => `<span class="${a === r.matched ? "hit" : ""}">${esc(a)}</span>`).join("");
+      const me = state.players.find((p) => p.id === myId);
+      const outNames = state.players.filter((p) => r.outIds.includes(p.id)).map((p) => p.name);
+      const iWon = me?.gain > 0;
+      const iLeft = r.outIds.includes(myId);
+      const verdict =
+        set.mode === "race"
+          ? r.first ? (r.firstId === myId ? "You got it!" : `${esc(r.first)} got it!`) : "Nobody got it"
+          : set.mode === "points"
+            ? r.right ? `${r.right} got it · ${esc(r.first)} was fastest` : "Nobody got it"
+            : outNames.length ? `Out: ${esc(outNames.join(", "))}` : r.right ? "Everyone survives" : "Nobody got it · everyone survives";
       app.innerHTML = `${head}
-        <div class="card stage reveal ${r.winnerId === myId ? "won" : ""}" role="status">
-          <p class="verdict">${r.winner ? (r.winnerId === myId ? "You got it!" : `${esc(r.winner)} got it!`) : "Nobody got it"}</p>
-          <img src="${esc(r.art)}" alt="" />
-          <h2>${esc(r.title)}</h2>
-          <p class="names">${names}</p>
+        <div class="card stage reveal ${iWon ? "won" : ""} ${iLeft ? "lost" : ""}" role="status">
+          <p class="verdict">${verdict}</p>
+          <img class="art" src="${esc(r.art)}" alt="" />
+          <h2 class="title">${esc(r.title)}</h2>
+          <p class="names">${artistsOf(r.artist).map((a) => `<span class="${a === r.matched ? "hit" : ""}">${esc(a)}</span>`).join("")}</p>
+          <p class="muted small">${esc([r.genre, r.year].filter(Boolean).join(" · "))}</p>
         </div>
         <div class="card" id="scores"></div>`;
+      if (iLeft) play("out");
+      else if (iWon && set.mode === "race") play("right");
     } else {
-      const ranked = [...state.players].sort((a, b) => b.score - a.score);
-      const top = ranked[0].score;
-      const champs = ranked.filter((p) => p.score === top);
+      const ranked = standings(state.players, set.mode);
+      const top = ranked[0];
+      const champs = set.mode === "knockout" ? ranked.filter((p) => !p.out) : ranked.filter((p) => p.score === top.score && top.score > 0);
+      const headline = champs.length ? `${esc(champs.map((p) => p.name).join(" & "))} ${champs.length > 1 ? "win" : "wins"}!` : "Nobody scored";
+      const step = (p, place) => (p ? `<div class="step p${place}">${face(p)}<b>${esc(p.name)}</b><span>${p.score}</span><i>${place}</i></div>` : "");
+      const result = `${champs.length ? `${champs.map((p) => p.name).join(" & ")} won` : "We played"} Kaun Gaaya? (${MODES[set.mode].name}). Can you beat that? ${location.origin}${location.pathname}`;
       app.innerHTML = `
         <div class="hero">
-          <p class="muted small">Game over</p>
-          <h1>${top ? `${esc(champs.map((p) => p.name).join(" & "))} ${champs.length > 1 ? "win" : "wins"}!` : "No points scored"}</h1>
-          ${top ? `<p>${top} of ${set.rounds} songs</p>` : ""}
+          <p class="muted small">${MODES[set.mode].name} · game over</p>
+          <h1 class="logo">${headline}</h1>
         </div>
+        <div class="podium">${step(ranked[1], 2)}${step(ranked[0], 1)}${step(ranked[2], 3)}</div>
         <div class="card" id="scores"></div>
-        ${host ? `<button class="big" id="again">Play again</button>` : `<p class="muted center" role="status">Waiting for the host…</p>`}`;
-      if (host) document.getElementById("again").onclick = startGame;
+        ${host ? `<button class="big" id="again">Play again</button><button class="ghost" id="change">Change settings</button>` : `<p class="muted center" role="status">Waiting for the host…</p>`}
+        <button class="ghost" id="brag">Share result</button>`;
+      $("brag").onclick = (e) =>
+        navigator.share ? navigator.share({ text: result }).catch(() => {}) : navigator.clipboard?.writeText(result).then(() => (e.target.textContent = "Copied"));
+      if (host) {
+        $("again").onclick = startGame;
+        $("change").onclick = () => {
+          game.phase = "lobby";
+          game.round = 0;
+          for (const p of game.players) p.out = false;
+          send();
+        };
+      }
+      if (champs.some((p) => p.id === myId)) play("win");
+      if (champs.length) confetti();
+    }
+    if ($("mute")) {
+      $("mute").onclick = (e) => {
+        sound.muted = audio.muted = !sound.muted;
+        store.set("localStorage", "kg-muted", sound.muted);
+        e.target.textContent = sound.muted ? "Sound off" : "Sound on";
+        e.target.setAttribute("aria-pressed", sound.muted);
+      };
     }
   }
 
-  const list = document.getElementById("scores");
+  if (state.phase === "playing") {
+    answerBox(state);
+    $("hint").textContent = state.hint ? `Hint: ${state.hint}` : state.credits > 1 && set.target !== "song" ? `${state.credits} artists on this one. Any one counts.` : "";
+    $("feed").innerHTML = state.feed.map((f) => `<li class="${f.id === myId ? "mine" : ""}"><b>${esc(f.name)}</b> ${esc(f.text)}</li>`).join("");
+    const mine = state.feed.filter((f) => f.id === myId).at(-1);
+    if (mine && `${mine.n}` !== lastFeed) {
+      lastFeed = `${mine.n}`;
+      play("wrong");
+      const input = $("text");
+      input?.classList.remove("shake");
+      void input?.offsetWidth; // restart the animation
+      input?.classList.add("shake");
+    }
+  }
+  const list = $("scores");
   if (list) list.innerHTML = scores(state);
-  const feed = document.getElementById("feed");
-  if (feed) feed.innerHTML = state.feed.map((f) => `<li class="${f.id === myId ? "mine" : ""}"><b>${esc(f.name)}</b> ${esc(f.text)}</li>`).join("");
-  const error = document.getElementById("error");
+  const error = $("error");
   if (error) error.textContent = state.error || "";
-  const rules = document.getElementById("rules");
-  if (rules) rules.textContent = `${MIXES[set.mix]} · ${set.rounds} songs · ${set.secs} seconds each`;
-  if (state.phase === "lobby") document.getElementById("count").textContent = `· ${state.players.length}`;
 }
 
 // The countdown runs on each player's own clock, from the time left the host sent.
 setInterval(() => {
   if (game?.phase !== "playing") return;
   const left = Math.max(0, deadline - Date.now());
-  const count = document.getElementById("count");
-  const bar = document.getElementById("bar");
-  if (count) count.textContent = Math.ceil(left / 1000);
-  if (bar) bar.style.transform = `scaleX(${left / (game.settings.secs * 1000)})`;
+  const seconds = Math.ceil(left / 1000);
+  const count = $("count");
+  const ring = $("ring");
+  if (count) count.textContent = seconds;
+  if (ring) ring.style.strokeDashoffset = 352 * (1 - left / (game.settings.secs * 1000));
+  if (seconds <= 3 && seconds > 0 && seconds !== lastTick) play("tick");
+  lastTick = seconds;
 }, 200);
 
 // A phone that comes back from another app re-announces itself straight away.
@@ -500,5 +721,13 @@ document.addEventListener("visibilitychange", () => {
   if (!client.connected) client.reconnect();
   else if (isHost) send();
 });
+
+track("visit");
+if (!store.get("localStorage", "kg-seen")) {
+  store.set("localStorage", "kg-seen", true);
+  track("new_player");
+}
+addEventListener("error", () => track("error"), { once: true });
+addEventListener("unhandledrejection", () => track("error"), { once: true });
 
 home();

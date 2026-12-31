@@ -2,18 +2,28 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#1b1024" />
-    <title>Kaun Gaaya? Guess the singer</title>
-    <meta name="description" content="A hit song plays, new Bollywood or English pop. First to name the artist gets the point. Play with friends, free." />
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23ffb627'/><path d='M13 8v12.5a3.5 3.5 0 1 1-2-3.2V8h10v3h-8z' fill='%231b1024'/></svg>" />
-    <link rel="stylesheet" href="style.css?v=5" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; worker-src blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://*.mzstatic.com; media-src data: https://*.apple.com; connect-src https://itunes.apple.com https://abacus.jasoncameron.dev wss://broker.emqx.io:8084; manifest-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#0d0716" />
+    <title>Kaun Gaaya? The song plays. You name it first.</title>
+    <meta name="description" content="A multiplayer music quiz. A hit song plays and friends race to name the artist or the song. Bollywood, Punjabi, pop, hip-hop, rock and K-pop. Free, no sign-up." />
+    <meta property="og:title" content="Kaun Gaaya?" />
+    <meta property="og:description" content="A hit song plays. Race your friends to name it. Free, no sign-up." />
+    <meta property="og:type" content="website" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="style.css?v=6" />
   </head>
   <body>
-    <main id="app"></main>
+    <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    <main id="app"><noscript>Kaun Gaaya? needs JavaScript to run.</noscript></main>
     <div id="toast" role="status" aria-live="polite"></div>
     <audio id="audio" preload="auto"></audio>
-    <script src="mqtt.min.js?v=5"></script>
-    <script type="module" src="app.js?v=5"></script>
+    <script src="mqtt.min.js?v=6"></script>
+    <script type="module" src="app.js?v=6"></script>
   </body>
 </html>

@@ -52,3 +52,16 @@ export function whoMatches(guess, credit) {
 }
 
 export const isMatch = (guess, credit) => whoMatches(guess, credit) !== null;
+
+// "Tum Hi Ho (From "Aashiqui 2") - Remastered" -> "Tum Hi Ho"
+export const cleanTitle = (title) => title.replace(/\s*[([].*$/, "").replace(/\s+-\s.*$/, "").trim() || title;
+
+// A song title is right when it is the title give or take typos, or a long
+// title's opening words (most of it, not just the first word or two).
+export function titleMatches(guess, title) {
+  const g = canon(guess);
+  const t = canon(cleanTitle(title));
+  if (!g || !t) return false;
+  if (close(g, t) || close(g.replaceAll(" ", ""), t.replaceAll(" ", ""))) return true;
+  return g.length >= 8 && g.length >= t.length * 0.75 && t.startsWith(g);
+}
