@@ -1,48 +1,56 @@
 import { isMatch } from "./match.js";
 
-// One player hosts: their browser picks the songs, judges guesses and sends
-// everyone the game state. Everyone else connects straight to the host.
-// ponytail: browser-to-browser through the free public PeerJS broker. The room
-// dies if the host leaves and some strict networks cannot connect; move to a
-// small relay server (e.g. a Cloudflare Worker) if that bites.
+// One player hosts: their browser picks the songs, judges guesses and publishes
+// the game state. Messages travel through a public MQTT relay, so it works
+// across any networks that allow an outgoing WebSocket.
+// ponytail: one free public broker with no login, on port 8084. Anyone who knows
+// a room code could spoof messages, and the room dies if the host leaves. Move
+// to a relay you own if either bites.
 
+const BROKER = "wss://broker.emqx.io:8084/mqtt";
 const ROUND_MS = 30000;
 const REVEAL_MS = 7000;
 const ROUNDS = 10;
-const ROOM = (code) => `kaun-gaaya-room-${code}`;
+const STATE = (code) => `kaun-gaaya/${code}/state`; // host -> everyone, retained
+const INBOX = (code) => `kaun-gaaya/${code}/host`; // everyone -> host
 const SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
 
+// Current Bollywood and Punjabi voices, plus chart English acts.
 const ARTISTS = [
-  "Arijit Singh", "Shreya Ghoshal", "Sonu Nigam", "Atif Aslam", "KK", "Kishore Kumar", "Lata Mangeshkar",
-  "Mohammed Rafi", "Asha Bhosle", "Udit Narayan", "Alka Yagnik", "Kumar Sanu", "A.R. Rahman", "Sunidhi Chauhan",
-  "Mohit Chauhan", "Shaan", "Neha Kakkar", "Badshah", "Yo Yo Honey Singh", "Jubin Nautiyal", "Armaan Malik",
-  "Diljit Dosanjh", "Sukhwinder Singh", "Rahat Fateh Ali Khan", "Shankar Mahadevan", "Vishal Dadlani",
-  "Amit Trivedi", "Darshan Raval", "B Praak", "Papon", "Lucky Ali", "Abhijeet", "Mika Singh", "Kailash Kher",
-  "Benny Dayal", "Neeti Mohan", "Tulsi Kumar", "Himesh Reshammiya", "Adnan Sami", "Javed Ali",
+  "Arijit Singh", "Shreya Ghoshal", "Jubin Nautiyal", "Vishal Mishra", "Sachet Tandon", "Darshan Raval", "B Praak",
+  "Neha Kakkar", "Badshah", "Yo Yo Honey Singh", "Diljit Dosanjh", "Karan Aujla", "AP Dhillon", "Atif Aslam",
+  "Armaan Malik", "Sunidhi Chauhan", "Shilpa Rao", "Jonita Gandhi", "Anirudh Ravichander", "Sid Sriram",
+  "Mohit Chauhan", "Sonu Nigam", "Asees Kaur", "Dhvani Bhanushali", "Guru Randhawa", "Stebin Ben", "Amit Trivedi",
+  "Vishal Dadlani", "Benny Dayal", "Nikhita Gandhi", "Anuv Jain", "Jasleen Royal", "Faheem Abdullah",
+  "Taylor Swift", "Ed Sheeran", "The Weeknd", "Dua Lipa", "Justin Bieber", "Billie Eilish", "Ariana Grande",
+  "Bruno Mars", "Coldplay", "Imagine Dragons", "Drake", "Post Malone", "Harry Styles", "Olivia Rodrigo",
+  "Sabrina Carpenter", "Shawn Mendes", "Maroon 5", "Rihanna", "Eminem", "Adele", "Lady Gaga", "Charlie Puth",
+  "Selena Gomez", "One Direction", "Doja Cat", "SZA", "Kendrick Lamar", "Travis Scott",
 ];
+const SINCE = "2016"; // only songs released from this year on
 
 const app = document.getElementById("app");
 const audio = document.getElementById("audio");
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const pick = (list) => list[Math.floor(Math.random() * list.length)];
 
-let peer; // our PeerJS connection
-let hostLink; // guest only: connection to the host
-let myId = "host";
+let client; // our connection to the relay
+let isHost = false;
+let room = "";
+let myId = Math.random().toString(36).slice(2, 10);
 let game = null; // latest state, as the host sent it
 let shown = ""; // which screen is built, so typing is not wiped by updates
 let notice = "";
 
 // ---------- host ----------
 
-const guests = new Map();
 const used = new Set();
 let song = null;
 let clock = 0;
 
 function send() {
   const state = { ...game, left: game.endsAt - Date.now() };
-  for (const link of guests.values()) if (link.open) link.send({ type: "state", state });
+  client.publish(STATE(room), JSON.stringify(state), { retain: true, qos: 1 });
   show(state);
 }
 
@@ -53,7 +61,11 @@ async function pickSong() {
       const url = `https://itunes.apple.com/search?term=${encodeURIComponent(artist)}&country=IN&media=music&entity=song&limit=60`;
       const { results } = await (await fetch(url)).json();
       const key = artist.toLowerCase();
-      const fits = results.filter((t) => t.previewUrl && t.artistName.toLowerCase().includes(key) && !used.has(t.trackId));
+      // The search lists an artist's best-known songs first, so the top of it is the hits.
+      const fits = results
+        .filter((t) => t.previewUrl && t.artistName.toLowerCase().includes(key) && !used.has(t.trackId))
+        .filter((t) => t.releaseDate >= SINCE && !/karaoke|instrumental|lo-?fi|remix|slowed/i.test(t.trackName))
+        .slice(0, 25);
       if (!fits.length) continue;
       const t = pick(fits);
       used.add(t.trackId);
@@ -118,49 +130,78 @@ function onGuess(id, text) {
   send();
 }
 
+const parse = (payload) => {
+  try {
+    return JSON.parse(payload.toString());
+  } catch {
+    return null;
+  }
+};
+
 function hostRoom(name) {
-  const code = Array.from({ length: 4 }, () => pick("ABCDEFGHJKLMNPQRSTUVWXYZ")).join("");
-  peer = new Peer(ROOM(code));
-  peer.on("open", () => {
-    game = { code, phase: "lobby", players: [{ id: "host", name, score: 0 }], round: 0, total: ROUNDS, url: "", endsAt: 0, reveal: null, feed: [], error: "" };
-    history.replaceState(null, "", `?room=${code}`);
+  isHost = true;
+  room = Array.from({ length: 4 }, () => pick("ABCDEFGHJKLMNPQRSTUVWXYZ")).join("");
+  // If this tab dies, the relay tells everyone the room has closed.
+  client = mqtt.connect(BROKER, { will: { topic: STATE(room), payload: JSON.stringify({ phase: "closed" }), retain: true, qos: 1 } });
+  const giveUp = setTimeout(() => game || fail("Could not reach the game relay. Check your internet and try again."), 10000);
+  client.on("connect", () => {
+    client.subscribe(INBOX(room), { qos: 1 });
+    if (game) return send(); // reconnected mid-game
+    clearTimeout(giveUp);
+    game = { code: room, phase: "lobby", players: [{ id: myId, name, score: 0 }], round: 0, total: ROUNDS, url: "", endsAt: 0, reveal: null, feed: [], error: "" };
+    history.replaceState(null, "", `?room=${room}`);
     send();
   });
-  peer.on("connection", (link) => {
-    link.on("data", (msg) => {
-      if (msg?.type === "join" && !guests.has(link.peer)) {
-        guests.set(link.peer, link);
-        game.players.push({ id: link.peer, name: String(msg.name || "Player").trim().slice(0, 16) || "Player", score: 0 });
-        send();
-      } else if (msg?.type === "guess") onGuess(link.peer, msg.text);
-    });
-    link.on("close", () => {
-      guests.delete(link.peer);
-      game.players = game.players.filter((p) => p.id !== link.peer);
+  client.on("message", (_, payload) => {
+    const msg = parse(payload);
+    if (!msg || typeof msg.id !== "string") return;
+    if (msg.type === "join") {
+      if (!game.players.some((p) => p.id === msg.id)) {
+        game.players.push({ id: msg.id, name: String(msg.name || "Player").trim().slice(0, 16) || "Player", score: 0 });
+      }
       send();
-    });
+    } else if (msg.type === "guess") onGuess(msg.id, msg.text);
+    else if (msg.type === "leave") {
+      game.players = game.players.filter((p) => p.id !== msg.id);
+      send();
+    }
   });
-  peer.on("error", (e) => (e.type === "unavailable-id" ? hostRoom(name) : fail("Connection problem: " + e.type)));
-  peer.on("disconnected", () => peer.reconnect());
 }
 
 // ---------- guest ----------
 
+let lastJoin = 0;
+function askToJoin(name) {
+  if (Date.now() - lastJoin < 2000) return;
+  lastJoin = Date.now();
+  client.publish(INBOX(room), JSON.stringify({ type: "join", id: myId, name }), { qos: 1 });
+}
+
 function joinRoom(name, code) {
-  peer = new Peer();
-  peer.on("open", (id) => {
-    myId = id;
-    hostLink = peer.connect(ROOM(code), { reliable: true });
-    hostLink.on("open", () => hostLink.send({ type: "join", name }));
-    hostLink.on("data", (msg) => msg?.type === "state" && show(msg.state));
-    hostLink.on("close", () => fail("The host left, so the room has closed."));
+  isHost = false;
+  room = code;
+  client = mqtt.connect(BROKER, { will: { topic: INBOX(room), payload: JSON.stringify({ type: "leave", id: myId }), qos: 1 } });
+  const giveUp = setTimeout(() => game || fail(`No room with the code ${code}. Check the code with the host.`), 8000);
+  client.on("connect", () => {
+    client.subscribe(STATE(room), { qos: 1 });
+    lastJoin = 0;
+    askToJoin(name);
   });
-  peer.on("error", (e) => fail(e.type === "peer-unavailable" ? `No room with the code ${code}.` : "Connection problem: " + e.type));
+  client.on("message", (_, payload) => {
+    const state = parse(payload);
+    if (!state) return;
+    if (state.phase === "closed") return game ? fail("The host left, so the room has closed.") : undefined;
+    clearTimeout(giveUp);
+    // Our join can get lost; ask again until the host lists us.
+    if (!state.players.some((p) => p.id === myId)) return askToJoin(name);
+    show(state);
+  });
 }
 
 function fail(message) {
-  peer?.destroy();
-  peer = hostLink = game = null;
+  client?.end(true);
+  client = game = null;
+  shown = "";
   audio.pause();
   notice = message;
   home();
@@ -173,7 +214,7 @@ function home() {
   const code = (new URLSearchParams(location.search).get("room") || "").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 4);
   app.innerHTML = `
     <h1>Kaun Gaaya?</h1>
-    <p class="muted">A Bollywood song plays. First to name the artist gets the point.</p>
+    <p class="muted">A hit song plays, new Bollywood or English pop. First to name the artist gets the point.</p>
     ${notice ? `<p class="error" role="alert">${esc(notice)}</p>` : ""}
     <form class="card" id="enter">
       <label for="name">Your name</label>
@@ -188,7 +229,7 @@ function home() {
   document.getElementById("enter").onsubmit = (e) => {
     e.preventDefault();
     const name = document.getElementById("name").value.trim().slice(0, 16);
-    const room = codeBox.value.toUpperCase().replace(/[^A-Z]/g, "");
+    const code = codeBox.value.toUpperCase().replace(/[^A-Z]/g, "");
     if (!name) return;
     try {
       localStorage.setItem("kg-name", name);
@@ -200,7 +241,7 @@ function home() {
     audio.play().catch(() => {});
     notice = "";
     app.innerHTML = `<h1>Kaun Gaaya?</h1><p class="muted" role="status">Connecting…</p>`;
-    if (room) joinRoom(name, room);
+    if (code) joinRoom(name, code);
     else hostRoom(name);
   };
 }
@@ -212,8 +253,8 @@ const scores = (state) =>
     .join("")}</ol>`;
 
 function show(state) {
-  game = hostLink ? state : game;
-  const host = !hostLink;
+  if (!isHost) game = state;
+  const host = isHost;
   const key = `${state.phase}-${state.round}`;
 
   if (state.phase === "playing" && audio.dataset.url !== state.url) {
@@ -260,8 +301,8 @@ function show(state) {
       box.focus();
       document.getElementById("guess").onsubmit = (e) => {
         e.preventDefault();
-        if (host) onGuess("host", box.value);
-        else hostLink.send({ type: "guess", text: box.value });
+        if (host) onGuess(myId, box.value);
+        else client.publish(INBOX(room), JSON.stringify({ type: "guess", id: myId, text: box.value }), { qos: 1 });
         box.value = "";
       };
     } else if (state.phase === "reveal") {
