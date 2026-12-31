@@ -1,11 +1,21 @@
 // Deciding whether a typed guess names one of a song's credited artists.
 
 export const norm = (s) =>
-  s.toLowerCase().normalize("NFD").replace(/[^a-z ]/g, "").replace(/\s+/g, " ").trim();
+  s.toLowerCase().normalize("NFD").replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+
+// Spellings that sound the same are folded together, so "Shreya Ghosal",
+// "Weekend" and "Arijeet" land on the same letters as the real names.
+function canon(s) {
+  const plain = norm(s).replace(/^the /, "");
+  const folded = plain
+    .replace(/ee/g, "i").replace(/oo/g, "u").replace(/ph/g, "f").replace(/sh/g, "s")
+    .replace(/w/g, "v").replace(/ck/g, "k").replace(/(.)\1+/g, "$1");
+  return folded.length >= 3 ? folded : plain;
+}
 
 // "Pritam, Arijit Singh & Shreya Ghoshal" -> each credited name.
 export const artistsOf = (credit) =>
-  credit.split(/,|&| feat\.? | ft\.? /i).map((s) => s.trim()).filter(Boolean);
+  credit.split(/,|&|\/| feat\.? | ft\.? | with | x /i).map((s) => s.trim()).filter(Boolean);
 
 function distance(a, b) {
   let row = Array.from({ length: b.length + 1 }, (_, i) => i);
@@ -19,16 +29,26 @@ function distance(a, b) {
   return row[b.length];
 }
 
-// Right if the guess is a credited name, or one word of it ("arijit"), give or
-// take a typo.
-export function isMatch(guess, credit) {
-  const g = norm(guess);
-  if (!g) return false;
-  return artistsOf(credit).some((artist) => {
-    const name = norm(artist);
-    if (g === name) return true;
-    if (!name || g.length < 3) return false;
-    if (distance(g, name) <= (name.length > 6 ? 2 : 1)) return true;
-    return g.length >= 4 && name.split(" ").some((word) => word.length >= 4 && distance(g, word) <= 1);
-  });
+// Longer names forgive more typos; the first letter must always be right.
+function close(guess, name) {
+  if (guess === name) return true;
+  if (guess[0] !== name[0]) return false;
+  return distance(guess, name) <= (name.length <= 4 ? 0 : name.length <= 7 ? 1 : 2);
 }
+
+// The credited artist this guess names, or null. A full name, the name inside
+// a longer guess, or one word of it of four letters or more ("arijit") counts.
+export function whoMatches(guess, credit) {
+  const g = canon(guess);
+  if (!g) return null;
+  for (const artist of artistsOf(credit)) {
+    const name = canon(artist);
+    if (!name) continue;
+    if (close(g, name) || close(g.replaceAll(" ", ""), name.replaceAll(" ", ""))) return artist;
+    if (` ${g} `.includes(` ${name} `)) return artist;
+    if (g.length >= 4 && name.split(" ").some((word) => word.length >= 4 && close(g, word))) return artist;
+  }
+  return null;
+}
+
+export const isMatch = (guess, credit) => whoMatches(guess, credit) !== null;
