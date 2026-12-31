@@ -1,0 +1,191 @@
+:root {
+  --bg: #1b1024;
+  --card: #2a1a38;
+  --line: #4a3560;
+  --ink: #fff6e9;
+  --muted: #b9a6c9;
+  --gold: #ffb627;
+  --pink: #ff5d8f;
+  --green: #5fe0a0;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  min-height: 100dvh;
+  background: var(--bg);
+  color: var(--ink);
+  font: 17px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main {
+  max-width: 34rem;
+  margin: 0 auto;
+  padding: 1.5rem 1.1rem 4rem;
+  display: grid;
+  gap: 1.1rem;
+}
+h1 {
+  margin: 1.5rem 0 0;
+  font-size: 2.6rem;
+  line-height: 1;
+  color: var(--gold);
+  letter-spacing: -0.02em;
+}
+h2 {
+  margin: 0;
+  font-size: 1.35rem;
+}
+p {
+  margin: 0;
+}
+.muted {
+  color: var(--muted);
+}
+.small {
+  font-size: 0.88rem;
+}
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 1rem;
+  display: grid;
+  gap: 0.75rem;
+}
+.row {
+  display: flex;
+  gap: 0.5rem;
+}
+input {
+  flex: 1;
+  min-width: 0;
+  min-height: 3rem;
+  padding: 0 0.9rem;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+}
+input:focus-visible,
+button:focus-visible {
+  outline: 3px solid var(--gold);
+  outline-offset: 2px;
+}
+button {
+  min-height: 3rem;
+  padding: 0 1.1rem;
+  border: 0;
+  border-radius: 10px;
+  background: var(--gold);
+  color: var(--bg);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+button.ghost {
+  background: transparent;
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.code {
+  font-size: 2.6rem;
+  font-weight: 800;
+  letter-spacing: 0.25em;
+  color: var(--gold);
+  text-align: center;
+}
+.error {
+  color: var(--pink);
+}
+ol.scores {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.35rem;
+}
+ol.scores li {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.45rem 0.7rem;
+  border-radius: 8px;
+  background: var(--bg);
+}
+ol.scores li.me {
+  outline: 1px solid var(--gold);
+}
+ol.scores b {
+  font-variant-numeric: tabular-nums;
+}
+.bar {
+  height: 8px;
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+.bar i {
+  display: block;
+  height: 100%;
+  width: 100%;
+  background: var(--pink);
+  transform-origin: left;
+  animation: drain linear forwards;
+}
+@keyframes drain {
+  to {
+    transform: scaleX(0);
+  }
+}
+.disc {
+  width: 5.5rem;
+  height: 5.5rem;
+  margin: 0.4rem auto;
+  border-radius: 50%;
+  background: repeating-radial-gradient(circle, #120a18 0 3px, #2a1a38 3px 6px);
+  border: 3px solid var(--gold);
+  animation: spin 2.4s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .disc {
+    animation: none;
+  }
+}
+ul.feed {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-height: 4.4rem;
+  display: grid;
+  gap: 0.15rem;
+  align-content: start;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+.reveal {
+  display: flex;
+  gap: 0.9rem;
+  align-items: center;
+}
+.reveal img {
+  width: 5.5rem;
+  height: 5.5rem;
+  border-radius: 10px;
+  flex: none;
+}
+.winner {
+  color: var(--green);
+  font-weight: 700;
+  font-size: 1.15rem;
+}
