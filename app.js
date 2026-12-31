@@ -181,7 +181,17 @@ function joinRoom(name, code) {
   isHost = false;
   room = code;
   client = mqtt.connect(BROKER, { will: { topic: INBOX(room), payload: JSON.stringify({ type: "leave", id: myId }), qos: 1 } });
-  const giveUp = setTimeout(() => game || fail(`No room with the code ${code}. Check the code with the host.`), 8000);
+  let found = false;
+  const giveUp = setTimeout(() => {
+    if (found) return;
+    fail(client.connected ? `No room with the code ${code}. Check the code with the host.` : "Could not reach the game relay. Try another Wi-Fi or mobile data.");
+  }, 10000);
+  // Keep knocking until the host lists us: a host whose phone is on another
+  // app cannot answer until they come back to the game.
+  const knock = setInterval(() => {
+    if (!client || game) return clearInterval(knock);
+    if (client.connected) askToJoin(name);
+  }, 2500);
   client.on("connect", () => {
     client.subscribe(STATE(room), { qos: 1 });
     lastJoin = 0;
@@ -190,10 +200,13 @@ function joinRoom(name, code) {
   client.on("message", (_, payload) => {
     const state = parse(payload);
     if (!state) return;
-    if (state.phase === "closed") return game ? fail("The host left, so the room has closed.") : undefined;
-    clearTimeout(giveUp);
-    // Our join can get lost; ask again until the host lists us.
-    if (!state.players.some((p) => p.id === myId)) return askToJoin(name);
+    if (state.phase === "closed") return found ? fail("The host left, so the room has closed.") : undefined;
+    found = true;
+    if (!state.players.some((p) => p.id === myId)) {
+      game = null;
+      app.innerHTML = `<h1>Kaun Gaaya?</h1><p role="status">Found room ${esc(code)}. Waiting for the host to let you in…</p><p class="muted small">If this stays, ask the host to open the game on their screen. A host who switched to another app cannot answer.</p>`;
+      return askToJoin(name);
+    }
     show(state);
   });
 }
@@ -277,7 +290,7 @@ function show(state) {
         </div>
         <div class="card"><h2>Players</h2><div id="scores"></div></div>
         <p class="error" id="error" role="alert"></p>
-        ${host ? `<button id="start">Start game</button>` : `<p class="muted" role="status">Waiting for the host to start…</p>`}`;
+        ${host ? `<button id="start">Start game</button><p class="muted small">Keep this page open on your screen. Friends cannot join while you are in another app.</p>` : `<p class="muted" role="status">Waiting for the host to start…</p>`}`;
       document.getElementById("copy").onclick = (e) =>
         navigator.clipboard?.writeText(link).then(() => (e.target.textContent = "Link copied"), () => prompt("Copy this link", link)) ?? prompt("Copy this link", link);
       if (host) document.getElementById("start").onclick = startGame;
