@@ -204,9 +204,24 @@ function finishRound() {
     const done = mode === "knockout" ? alive <= 1 || game.round >= KNOCKOUT_MAX_ROUNDS : game.round >= game.settings.rounds;
     if (!done) return startRound();
     game.phase = "over";
+    record();
     send();
     track("game_finished");
   }, REVEAL_MS);
+}
+
+// The room's leaderboard: each finished game adds to everyone who played it.
+function record() {
+  const played = game.players.filter((p) => !p.away && p.outAt !== 0); // not the ones who only watched
+  const best = Math.max(...played.map((p) => p.score));
+  for (const p of played) {
+    const won = game.settings.mode === "knockout" ? !p.out : best > 0 && p.score === best;
+    p.games = (p.games || 0) + 1;
+    p.wins = (p.wins || 0) + (won ? 1 : 0);
+    p.hi = Math.max(p.hi ?? 0, p.score);
+    p.lo = Math.min(p.lo ?? p.score, p.score);
+  }
+  game.games = (game.games || 0) + 1;
 }
 
 function startGame() {
@@ -243,6 +258,7 @@ function onGuess(id, text) {
   player.gain = mode === "points" ? speedPoints(endsAt - Date.now(), secs * 1000) : 1;
   player.score += player.gain;
   correct.push(id);
+  player.songs = (player.songs || 0) + 1;
   matched ||= result.label;
   // A race ends on the first right answer; the others once everyone is in.
   if (mode === "race" || contenders().every((p) => p.answered)) finishRound();
@@ -315,6 +331,7 @@ function sane(s) {
   const players = s.players.slice(0, MAX_PLAYERS).map((p) => ({
     id: text(p?.id, 12).replace(/[^a-f0-9]/g, "") || "0", name: text(p?.name, 16) || "Player", score: count(p?.score, 1e6), gain: count(p?.gain, 1000),
     away: p?.away === true, out: p?.out === true, answered: p?.answered === true, ...(Number.isFinite(p?.outAt) ? { outAt: p.outAt } : {}),
+    games: count(p?.games, 999), wins: count(p?.wins, 999), songs: count(p?.songs, 99999), hi: count(p?.hi, 1e6), lo: count(p?.lo, 1e6),
   }));
   if (!packs.length || !players.length) return null;
   const r = s.reveal;
@@ -325,7 +342,7 @@ function sane(s) {
   };
   if (s.phase === "reveal" && !reveal) return null;
   return {
-    code: text(s.code, 4), phase: s.phase, players, round: count(s.round, 99), left: count(s.left, 30000),
+    code: text(s.code, 4), phase: s.phase, players, round: count(s.round, 99), left: count(s.left, 30000), games: count(s.games, 999),
     settings: { mode: set.mode, target: set.target, packs, rounds: count(set.rounds, 20) || 10, secs: count(set.secs, 30) || 20 },
     url: media(s.url), art: media(s.art), credits: count(s.credits, 20), hint: text(s.hint, 200), reveal, error: text(s.error, 200),
     feed: Array.isArray(s.feed) ? s.feed.slice(-6).map((f) => ({ id: text(f?.id, 12), name: text(f?.name, 16), text: text(f?.text, 60), n: count(f?.n, 1e15) })) : [],
@@ -460,6 +477,19 @@ function scores(state) {
     .join("")}</ol>`;
 }
 
+// Everything this room has played so far. Scores are per game, so a Speed
+// game's thousands and a Race game's handful sit in the same columns.
+function board(state) {
+  if (!state.games) return "";
+  const rows = state.players
+    .filter((p) => p.games)
+    .sort((a, b) => b.wins - a.wins || b.songs - a.songs)
+    .map((p) => `<tr class="${p.id === myId ? "me" : ""}"><td>${esc(p.name)}</td><td>${p.wins}</td><td>${p.games}</td><td>${p.songs || 0}</td><td>${p.hi}</td><td>${p.lo}</td></tr>`)
+    .join("");
+  return `<div class="card"><h2>Room leaderboard <span class="muted small">· ${state.games} ${state.games === 1 ? "game" : "games"}</span></h2>
+    <div class="scroll"><table><tr><th>Player</th><th>Wins</th><th>Played</th><th>Songs right</th><th>Best score</th><th>Worst score</th></tr>${rows}</table></div></div>`;
+}
+
 const choice = (setting, value, text, current) =>
   `<button type="button" class="seg" data-set="${setting}" data-value="${value}" aria-pressed="${String(value) === String(current)}">${text}</button>`;
 
@@ -501,6 +531,7 @@ function lobby(state, host) {
         : `<div class="card"><h2>Game</h2><p class="muted">${summary(set)}</p><p class="muted small">${MODES[set.mode].blurb}</p></div>`
     }
     <div class="card"><h2>Players <span class="muted small">· ${state.players.length}</span></h2><div id="scores"></div></div>
+    ${board(state)}
     <p class="error" id="error" role="alert"></p>
     ${
       host
@@ -656,8 +687,14 @@ function show(state) {
         </div>
         <div class="podium">${step(ranked[1], 2)}${step(ranked[0], 1)}${step(ranked[2], 3)}</div>
         <div class="card" id="scores"></div>
+        ${board(state)}
         ${host ? `<button class="big" id="again">Play again</button><button class="ghost" id="change">Change settings</button>` : `<p class="muted center" role="status">Waiting for the host…</p>`}
-        <button class="ghost" id="brag">Share result</button>`;
+        <button class="ghost" id="brag">Share result</button>
+        <div class="card center"><p class="muted small">New players can join now for the next game</p><p class="code small-code">${esc(state.code)}</p><button class="ghost" id="invite">Copy invite link</button></div>`;
+      $("invite").onclick = (e) => {
+        const link = `${location.origin}${location.pathname}?room=${state.code}`;
+        navigator.clipboard?.writeText(link).then(() => (e.target.textContent = "Link copied"), () => prompt("Copy this link", link)) ?? prompt("Copy this link", link);
+      };
       $("brag").onclick = (e) =>
         navigator.share ? navigator.share({ text: result }).catch(() => {}) : navigator.clipboard?.writeText(result).then(() => (e.target.textContent = "Copied"));
       if (host) {

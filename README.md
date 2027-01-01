@@ -16,6 +16,10 @@ One person creates a room and shares the code or link. No sign-up, no install.
 - **Music**: any mix of Bollywood hits, Bollywood 90s and 2000s, Punjabi, English pop, hip-hop, rock and K-pop.
 - **Songs** per game and **clip length**.
 
+## Room leaderboard
+
+A room keeps a running table across its games: wins, games played, songs right, and each player's best and worst score. New players can join between games with the same code. The table lives with the host, so it ends when the room does.
+
 ## How answers are judged
 
 - Any artist credited on the song counts, including featured guests. One name is enough.

@@ -842,3 +842,19 @@ th {
   display: grid;
   gap: 0.9rem;
 }
+
+/* room leaderboard */
+.scroll {
+  overflow-x: auto;
+}
+.scroll table {
+  min-width: 26rem;
+  font-size: 0.9rem;
+}
+tr.me td {
+  color: var(--gold);
+  font-weight: 700;
+}
+.small-code {
+  font-size: 2.4rem;
+}
